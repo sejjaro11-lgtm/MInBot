@@ -7,5 +7,6 @@ pinecone
 st-gsheets-connection
 pandas
 yfinance
-duckduckgo-search
+ddgs
 curl_cffi
+requests
