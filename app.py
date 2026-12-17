@@ -49,6 +49,18 @@ def format_prague_time(dt_obj=None):
         tz_label = "SELČ"
     return local_dt.strftime(f"%Y-%m-%d %H:%M {tz_label}")
 
+def clean_company_name(name):
+    """Odstraní právní přípony (Inc., AG, Corp., SE...) pro přesnější vyhledávání zpráv."""
+    if not name:
+        return ""
+    cleaned = re.sub(
+        r",?\s*\b(Inc\.?|Incorporated|Corp\.?|Corporation|Ltd\.?|Limited|PLC|AG|SE|N\.V\.?|S\.A\.?|Co\.?|Company|Holdings?|Group)\b\.?",
+        "",
+        name,
+        flags=re.IGNORECASE
+    )
+    return re.sub(r"\s+", " ", cleaned).strip() or name
+
 # --- 2. NAČTENÍ KLÍČŮ (SECRETS) ---
 try:
     PINECONE_KEY = st.secrets["PINECONE_API_KEY"]
@@ -127,7 +139,6 @@ def analyze_and_plot(ticker_symbol, start_date=None, end_date=None, unit_label=N
                 y_data = y_data.iloc[:, 0]
             y_data = y_data.dropna()
 
-            # Ošetření časové osy (roky RRRR vs konkrétní dny RRRR-MM-DD)
             if start_date:
                 start_date = start_date.strip()
                 if len(start_date) == 4 and start_date.isdigit():
@@ -212,7 +223,6 @@ def get_live_price_snapshot(ticker_symbol):
         pass
 
     try:
-        # 5minutová data včetně pre-marketu a after-hours pro nejčerstvější obchod
         intraday = yf.download(ticker_symbol, period="5d", interval="5m", prepost=True, progress=False)
         if not intraday.empty:
             close = intraday["Close"]
@@ -329,6 +339,7 @@ def get_trusted_news(ticker_symbol, company_name):
     errors = []
     collected = []
     seen_titles = set()
+    search_name = clean_company_name(company_name) or ticker_symbol
 
     yf_items, yf_err = _fetch_yahoo_news(ticker_symbol, max_items=5)
     if yf_err:
@@ -340,8 +351,7 @@ def get_trusted_news(ticker_symbol, company_name):
             collected.append(it)
 
     if len(collected) < 5:
-        clean_name = company_name if company_name and company_name != ticker_symbol else ticker_symbol
-        g_query = f'"{clean_name}" OR {ticker_symbol} stock OR market when:14d'
+        g_query = f'"{search_name}" OR {ticker_symbol} (stock OR shares OR earnings OR market) when:14d'
         gn_items, gn_err = _fetch_google_news_rss(g_query, max_items=5, lang="en")
         if gn_err:
             errors.append(gn_err)
@@ -356,7 +366,7 @@ def get_trusted_news(ticker_symbol, company_name):
             trusted_domains = ["reuters.com", "bloomberg.com", "cnbc.com", "ft.com", "wsj.com", "finance.yahoo.com"]
             sites_query = " OR ".join([f"site:{d}" for d in trusted_domains])
             with DDGS() as ddgs:
-                results = list(ddgs.text(f'"{company_name}" ({sites_query})', max_results=4))
+                results = list(ddgs.text(f'"{search_name}" ({sites_query})', max_results=4))
                 for r in results:
                     collected.append({
                         "title": r.get("title", ""),
@@ -385,10 +395,12 @@ def get_trusted_news(ticker_symbol, company_name):
 # --- 4.3 MAKRO A GEOPOLITICKÝ RADAR (GOOGLE NEWS RSS + ZÁLOHA DDGS | FAIL-CLOSED) ---
 def get_social_macro_news(topic_name, lang="en"):
     errors = []
+    clean_topic = clean_company_name(topic_name) if lang == "en" else topic_name
+
     if lang == "cs":
-        query = f'"{topic_name}" (inflace OR úrokové sazby OR ČNB OR ekonomika OR dotace) when:30d'
+        query = f'"{clean_topic}" (inflace OR úrokové sazby OR ČNB OR ekonomika OR dotace) when:30d'
     else:
-        query = f'"{topic_name}" (macro OR geopolitics OR tariffs OR Fed OR inflation OR supply chain OR regulation) when:14d'
+        query = f'"{clean_topic}" (tariffs OR Fed OR inflation OR geopolitics OR China OR supply chain OR regulation OR rates) when:14d'
 
     items, err = _fetch_google_news_rss(query, max_items=4, lang=lang)
     if err:
@@ -397,7 +409,7 @@ def get_social_macro_news(topic_name, lang="en"):
     if not items and DDG_AVAILABLE:
         try:
             with DDGS() as ddgs:
-                results = list(ddgs.text(f'"{topic_name}" macro geopolitics economy trend', max_results=3))
+                results = list(ddgs.text(f'"{clean_topic}" macro geopolitics tariffs economy', max_results=3))
                 for r in results:
                     items.append({
                         "title": r.get("title", ""),
@@ -418,7 +430,7 @@ def get_social_macro_news(topic_name, lang="en"):
         return f"[MACRO_SOURCE_ERROR] Makro radar selhal ({' | '.join(errors)}). Analytik musí otevřeně uvést, že živé makro zprávy se nepodařilo stáhnout."
     return "Ve sledovaných zpravodajských kanálech nebyly za posledních 14 dní zaznamenány specifické nové makro zprávy k tomuto tématu."
 
-# --- 4.4 TECHNICKÁ ANALÝZA (VELKÁ TROJKA + 52T ROZMEZÍ A DENNÍ ZMĚNA) ---
+# --- 4.4 TECHNICKÁ ANALÝZA (DETERMINISTICKÉ ŠTÍTKY SMA, RSI A MACD PŘÍMO V PYTHONU) ---
 def get_technical_data(ticker_symbol):
     result = {
         "ok": False,
@@ -473,12 +485,47 @@ def get_technical_data(ticker_symbol):
         signal = macd.ewm(span=9, adjust=False).mean()
         macd_hist = float((macd - signal).iloc[-1]) if len(close) >= 26 else float("nan")
 
-        cross_status = "Nedostatek historie pro SMA 200"
+        # 1. Deterministické vyhodnocení SMA 50 vs SMA 200 A POZICE CENY (Konec zavádějícího "Zlatého kříže")
         if not pd.isna(sma_50) and not pd.isna(sma_200):
-            if sma_50 > sma_200:
-                cross_status = "Zlatý kříž (SMA 50 je nad SMA 200 – dlouhodobě rostoucí struktura)"
+            cross_part = "SMA 50 je nad SMA 200 (historický Zlatý kříž)" if sma_50 > sma_200 else "SMA 50 je pod SMA 200 (Kříž smrti)"
+            if current_price > sma_50 and current_price > sma_200:
+                price_pos = "Cena je NAD SMA 50 i NAD SMA 200 → silný rostoucí trend"
+            elif current_price < sma_50 and current_price > sma_200:
+                price_pos = "Cena klesla POD SMA 50, ale drží se NAD SMA 200 → krátkodobé oslabení v rámci dlouhodobého růstu"
+            elif current_price > sma_50 and current_price < sma_200:
+                price_pos = "Cena se dostala NAD SMA 50, ale zůstává POD SMA 200 → krátkodobé zotavení v rámci delšího poklesu"
             else:
-                cross_status = "Kříž smrti (SMA 50 je pod SMA 200 – dlouhodobě klesající struktura)"
+                price_pos = "⚠️ VAROVÁNÍ: Cena spadla POD SMA 50 i POD SMA 200 → trh výrazně oslabil pod dlouhodobý průměr"
+            trend_verdict = f"{price_pos} | Struktura průměrů: {cross_part}"
+        elif not pd.isna(sma_50):
+            pos50 = "NAD SMA 50 (krátkodobě roste)" if current_price > sma_50 else "POD SMA 50 (krátkodobě oslabuje)"
+            trend_verdict = f"Cena je {pos50} (nedostatek historie pro SMA 200)"
+        else:
+            trend_verdict = "Nedostatek historie pro výpočet klouzavých průměrů"
+
+        # 2. Deterministické vyhodnocení RSI 14 (Přísně podle makléřských hranic 30 / 70)
+        if pd.isna(rsi_val):
+            rsi_verdict = "Nedostatek dat"
+        elif rsi_val < 30:
+            rsi_verdict = "Přeprodaná oblast (pod hranicí 30 – silný prodejní tlak, možný technický odraz)"
+        elif rsi_val < 40:
+            rsi_verdict = "Spodní část neutrálního pásma (30–40 – oslabený trh blízko přeprodanosti, ale ZATÍM NENÍ pod hranicí 30)"
+        elif rsi_val <= 60:
+            rsi_verdict = "Neutrální pásmo (40–60 – vyrovnaný boj mezi kupci a prodejci)"
+        elif rsi_val <= 70:
+            rsi_verdict = "Horní část neutrálního pásma (60–70 – silnější nákupní tlak, blíží se překoupenosti)"
+        else:
+            rsi_verdict = "Překoupená oblast (nad hranicí 70 – trh může být krátkodobě přehřátý, riziko korekce)"
+
+        # 3. Deterministické vyhodnocení MACD Histogramu
+        if pd.isna(macd_hist):
+            macd_verdict = "Nedostatek dat"
+        elif macd_hist > 0:
+            macd_verdict = "Kladná hybnost (krátkodobý tlak směřuje spíše nahoru)"
+        elif macd_hist < 0:
+            macd_verdict = "Záporná hybnost (krátkodobý tlak směřuje spíše dolů)"
+        else:
+            macd_verdict = "Neutrální hybnost (bod zlomu)"
 
         def fmt(val):
             return f"{val:.2f}" if (val is not None and not pd.isna(val)) else "HODNOTA_NEEXISTUJE"
@@ -494,15 +541,15 @@ def get_technical_data(ticker_symbol):
             "ytd_pct": ytd_pct,
             "text": (
                 f"TECHNICKÁ ANALÝZA (Zdroj: Yahoo Finance historie | Poslední uzavřený obchodní den: {last_trade_date}):\n"
-                f"- Poslední zavírací cena/hodnota: {fmt(current_price)}\n"
-                f"- Denní změna (zavřený den): {f'{daily_change_pct:+.2f} %' if daily_change_pct is not None else 'HODNOTA_NEEXISTUJE'}\n"
+                f"- Poslední oficiální zavírací cena/hodnota: {fmt(current_price)}\n"
+                f"- Denní změna (poslední uzavřený den): {f'{daily_change_pct:+.2f} %' if daily_change_pct is not None else 'HODNOTA_NEEXISTUJE'}\n"
                 f"- 52týdenní rozmezí (Min – Max): {fmt(low_52w)} – {fmt(high_52w)}\n"
                 f"- Výkonnost od začátku roku (YTD): {f'{ytd_pct:+.2f} %' if ytd_pct is not None else 'HODNOTA_NEEXISTUJE'}\n"
                 f"- SMA 50 (50denní průměr): {fmt(sma_50)}\n"
                 f"- SMA 200 (200denní průměr): {fmt(sma_200)}\n"
-                f"- Struktura trendu: {cross_status}\n"
-                f"- RSI 14 (síla pohybu 0–100): {fmt(rsi_val)}\n"
-                f"- MACD Histogram (hybnost): {fmt(macd_hist)}"
+                f"- Deterministický verdikt trendu (SMA): {trend_verdict}\n"
+                f"- RSI 14: {fmt(rsi_val)} → {rsi_verdict}\n"
+                f"- MACD Histogram: {fmt(macd_hist)} → {macd_verdict}"
             )
         })
     except Exception as e:
@@ -522,7 +569,6 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
     metrics_data = {}
     av_resp = {}
 
-    # 1. Yahoo Finance (.info)
     try:
         stock = yf.Ticker(ticker)
         yf_info = stock.info if stock.info else {}
@@ -531,7 +577,6 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
     except Exception as e:
         error_log.append(f"Yahoo Finance .info: {str(e)}")
 
-    # 2. Financial Modeling Prep (záloha)
     if FMP_KEY:
         try:
             q_url = f"https://financialmodelingprep.com/api/v3/quote/{ticker}?apikey={FMP_KEY}"
@@ -547,7 +592,6 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
         except Exception as e:
             error_log.append(f"FMP: {str(e)}")
 
-    # 3. Alpha Vantage (třetí záloha jen pokud předchozí selhaly)
     if not yf_info and not quote_data and AV_KEY:
         try:
             av_url = f"https://www.alphavantage.co/query?function=OVERVIEW&symbol={ticker}&apikey={AV_KEY}"
@@ -557,7 +601,6 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
         except Exception as e:
             error_log.append(f"Alpha Vantage: {str(e)}")
 
-    # Určení typu aktiva v Pythonu
     raw_qtype = (yf_info.get("quoteType") or "").upper()
     if ticker.startswith("^") or raw_qtype == "INDEX":
         asset_type = "INDEX"
@@ -584,7 +627,6 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
         trade_currency = (yf_info.get("currency") or live_snap.get("fast_currency") or "USD").upper()
     fin_currency = (yf_info.get("financialCurrency") or (trade_currency if trade_currency != "bodů" else "USD")).upper()
 
-    # Stav burzy v češtině
     market_state_raw = (yf_info.get("marketState") or "").upper()
     state_map = {
         "REGULAR": "🟢 Hlavní burza je otevřena (průběžný obchod)",
@@ -596,7 +638,6 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
     }
     market_state_cz = state_map.get(market_state_raw, "ℹ️ Stav trhu nebyl burzou specifikován (US burza obchoduje 15:30–22:00 SEČ)")
 
-    # Kaskáda nejčerstvější ceny (Intraday/Pre-market 5m -> fast_info -> .info -> FMP -> denní historie)
     price_num = None
     price_source = "Neznámý"
     price_time_note = ""
@@ -637,14 +678,12 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
         if "Yahoo Finance" not in sources_used:
             sources_used.append("Yahoo Finance historie")
 
-    # Poslední oficiální zavírací cena (pro srovnání s pre-marketem)
     last_close_num = tech_dict.get("last_close")
     last_close_display = (
         f"{last_close_num:,.2f} {trade_currency} ({tech_dict.get('last_trade_date')})"
         if last_close_num is not None else "HODNOTA_NEEXISTUJE"
     )
 
-    # PROTOKOL FAIL-CLOSED: Pokud selhala všechna data, tvrdě zastavit!
     if price_num is None and not yf_info and not quote_data and not av_resp:
         return {
             "ok": False,
@@ -660,22 +699,30 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
         }
 
     price_display = f"{price_num:,.2f} {trade_currency}" if price_num is not None else "HODNOTA_NEEXISTUJE"
+    is_live_different = (
+        price_num is not None and last_close_num is not None and abs(price_num - last_close_num) > 0.01
+    )
 
-    # Změna oproti předchozímu závěru
     prev_ref = live_snap.get("fast_prev_close") or tech_dict.get("last_close")
-    daily_chg = None
-    if price_num is not None and last_close_num is not None and abs(price_num - last_close_num) > 0.001:
-        # Intradenní / pre-market pohyb oproti poslednímu uzavřenému dni
+    if is_live_different:
         daily_chg = ((price_num - last_close_num) / last_close_num) * 100
         daily_change_label = f"{daily_chg:+.2f} % (aktuální pohyb oproti poslednímu závěru {tech_dict.get('last_trade_date')})"
+        price_clarity_note = (
+            f"POZOR NA DVĚ CENY: Aktuální živá/pre-market cena je {price_display} ({price_time_note or price_source}), "
+            f"zatímco poslední oficiální závěr burzy (základ pro P/E a technickou analýzu) je {last_close_display}. "
+            f"Vždy uveď oba údaje srozumitelně vedle sebe, aby laik nebyl zmatený!"
+        )
     elif tech_dict.get("daily_change_pct") is not None:
         daily_chg = tech_dict["daily_change_pct"]
         daily_change_label = f"{daily_chg:+.2f} % (poslední uzavřený obchodní den {tech_dict.get('last_trade_date')})"
+        price_clarity_note = f"Aktuální cena se shoduje s posledním oficiálním závěrem ({last_close_display})."
     elif prev_ref and price_num is not None:
         daily_chg = ((price_num - prev_ref) / prev_ref) * 100
         daily_change_label = f"{daily_chg:+.2f} %"
+        price_clarity_note = f"Aktuální cena: {price_display}."
     else:
         daily_change_label = "HODNOTA_NEEXISTUJE"
+        price_clarity_note = f"Aktuální cena: {price_display}."
 
     def format_money(val, curr):
         if val is None or val == "HODNOTA_NEEXISTUJE" or val == "":
@@ -705,7 +752,7 @@ def fetch_market_data(ticker_symbol, tech_dict, live_snap=None):
     sources_str = ", ".join(sources_used) if sources_used else "Yahoo Finance"
 
     # =========================================================================
-    # VĚTEV A: ETF / INDEX / KOMODITA / KRYPTO (BEZ FIREMNÍHO DLUHU A GRAHAMA)
+    # VĚTEV A: ETF / INDEX / KOMODITA / KRYPTO
     # =========================================================================
     if asset_type in ("ETF", "INDEX", "COMMODITY", "CRYPTO"):
         ter_display = "HODNOTA_NEEXISTUJE"
@@ -748,9 +795,10 @@ Stav trhu: {market_state_cz}
 Zdroje dat: {sources_str}
 Zdroj ceny: {price_source} {f'({price_time_note})' if price_time_note else ''}
 Čas stažení dat: {timestamp_local}
+{price_clarity_note}
 
 KLÍČOVÉ PARAMETRY AKTIVA:
-- Aktuální hodnota / cena: {price_display}
+- Aktuální hodnota / živá cena: {price_display}
 - Poslední oficiální zavírací cena: {last_close_display}
 - Změna: {daily_change_label}
 - 52týdenní rozmezí: {safe_fmt(tech_dict.get('low_52w'))} – {safe_fmt(tech_dict.get('high_52w'))} {trade_currency}
@@ -780,7 +828,7 @@ KLÍČOVÉ PARAMETRY AKTIVA:
         }
 
     # =========================================================================
-    # VĚTEV B: JEDNOTLIVÁ AKCIE (EQUITY) – AUDIT-GRADE FUNDAMENTY A KONTROLY
+    # VĚTEV B: JEDNOTLIVÁ AKCIE (EQUITY) – AUDIT-GRADE FUNDAMENTY A DETEKTOR ANOMÁLIÍ
     # =========================================================================
     def get_best_with_source(yf_key, fmp_q_key=None, av_key=None, m_key=None):
         if yf_info and yf_key and yf_info.get(yf_key) is not None:
@@ -806,32 +854,35 @@ KLÍČOVÉ PARAMETRY AKTIVA:
     country = yf_info.get("country") or "Neznámá"
     sector = yf_info.get("sector") or "HODNOTA_NEEXISTUJE"
 
-    # Křížová kontrola P/E = Cena / EPS TTM
+    # Křížová kontrola P/E = Oficiální závěr / EPS TTM (řeší rozpor pre-market vs. oficiální závěr)
     pe_audit_note = "Ověření P/E z EPS nebylo možné (chybí kladné EPS nebo se liší měna účetnictví)."
+    ref_price_for_pe = last_close_num if last_close_num is not None else price_num
     try:
-        if price_num is not None and eps_ttm != "HODNOTA_NEEXISTUJE" and trade_currency == fin_currency:
+        if ref_price_for_pe is not None and eps_ttm != "HODNOTA_NEEXISTUJE" and trade_currency == fin_currency:
             eps_f = float(eps_ttm)
             if eps_f > 0:
-                pe_calc = price_num / eps_f
+                pe_calc = ref_price_for_pe / eps_f
+                live_pe_extra = f" (při živé/pre-market ceně {price_num:.2f} by P/E činilo {price_num / eps_f:.2f})" if is_live_different else ""
                 if pe_trailing != "HODNOTA_NEEXISTUJE":
                     pe_api = float(pe_trailing)
                     diff_pct = abs(pe_calc - pe_api) / pe_api * 100 if pe_api else 0
                     if diff_pct > 2.0:
                         pe_audit_note = (
                             f"⚠️ ROZPOR P/E (>2 %): Zdroj {pe_src} uvádí {pe_api:.2f}, "
-                            f"přímý přepočet Cena ({price_num:.2f}) / EPS TTM ({eps_f:.2f}) dává {pe_calc:.2f}."
+                            f"přímý přepočet Závěr ({ref_price_for_pe:.2f}) / EPS TTM ({eps_f:.2f}) dává {pe_calc:.2f}{live_pe_extra}."
                         )
                     else:
-                        pe_audit_note = f"✅ Křížově ověřeno (Cena / EPS TTM {eps_f:.2f} = {pe_calc:.2f}, shoda se zdrojem {pe_src})."
+                        pe_audit_note = f"✅ Křížově ověřeno: Oficiální závěr ({ref_price_for_pe:.2f}) / EPS TTM ({eps_f:.2f}) = {pe_calc:.2f} (shoda se zdrojem {pe_src}){live_pe_extra}."
                 else:
                     pe_trailing = pe_calc
-                    pe_src = "Vypočteno v Pythonu (Cena / EPS TTM)"
-                    pe_audit_note = f"✅ Dopočteno přímo v Pythonu: Cena / EPS TTM ({eps_f:.2f}) = {pe_calc:.2f}."
+                    pe_src = "Vypočteno v Pythonu (Závěr / EPS TTM)"
+                    pe_audit_note = f"✅ Dopočteno přímo v Pythonu: Oficiální závěr ({ref_price_for_pe:.2f}) / EPS TTM ({eps_f:.2f}) = {pe_calc:.2f}{live_pe_extra}."
     except Exception:
         pass
 
-    # Normalizace Debt-to-Equity (Yahoo vrací %, FMP vrací poměr)
+    # Normalizace Debt-to-Equity
     dte_display = "HODNOTA_NEEXISTUJE"
+    dte_ratio = None
     if debt_to_equity_raw != "HODNOTA_NEEXISTUJE":
         try:
             dte_val = float(debt_to_equity_raw)
@@ -845,35 +896,46 @@ KLÍČOVÉ PARAMETRY AKTIVA:
         except Exception:
             pass
 
+    roe_num = None
     roe = "HODNOTA_NEEXISTUJE"
     if yf_info.get("returnOnEquity") is not None:
-        roe = f"{float(yf_info['returnOnEquity']) * 100:.2f} % [Zdroj: Yahoo Finance]"
+        roe_num = float(yf_info["returnOnEquity"]) * 100
+        roe = f"{roe_num:.2f} % [Zdroj: Yahoo Finance]"
     elif metrics_data.get("roeTTM") is not None:
-        roe = f"{float(metrics_data['roeTTM']) * 100:.2f} % [Zdroj: FMP]"
+        roe_num = float(metrics_data["roeTTM"]) * 100
+        roe = f"{roe_num:.2f} % [Zdroj: FMP]"
 
+    margin_num = None
     profit_margin = "HODNOTA_NEEXISTUJE"
     if yf_info.get("profitMargins") is not None:
-        profit_margin = f"{float(yf_info['profitMargins']) * 100:.2f} % [Zdroj: Yahoo Finance]"
+        margin_num = float(yf_info["profitMargins"]) * 100
+        profit_margin = f"{margin_num:.2f} % [Zdroj: Yahoo Finance]"
     elif metrics_data.get("netProfitMarginTTM") is not None:
-        profit_margin = f"{float(metrics_data['netProfitMarginTTM']) * 100:.2f} % [Zdroj: FMP]"
+        margin_num = float(metrics_data["netProfitMarginTTM"]) * 100
+        profit_margin = f"{margin_num:.2f} % [Zdroj: FMP]"
 
+    div_yield_num = None
     dividend_yield = "HODNOTA_NEEXISTUJE"
     try:
         div_rate = yf_info.get("dividendRate")
-        if div_rate is not None and price_num and price_num > 0:
-            dy = (float(div_rate) / price_num) * 100
+        if div_rate is not None and ref_price_for_pe and ref_price_for_pe > 0:
+            dy = (float(div_rate) / ref_price_for_pe) * 100
             if 0 <= dy <= 25:
+                div_yield_num = dy
                 dividend_yield = f"{dy:.2f} % (roční dividenda {float(div_rate):.2f} {trade_currency} / akcii)"
         if dividend_yield == "HODNOTA_NEEXISTUJE" and yf_info.get("trailingAnnualDividendYield") is not None:
             dy = float(yf_info["trailingAnnualDividendYield"]) * 100
             if 0 <= dy <= 25:
+                div_yield_num = dy
                 dividend_yield = f"{dy:.2f} % [Zdroj: Yahoo Finance]"
         if dividend_yield == "HODNOTA_NEEXISTUJE" and metrics_data.get("dividendYieldPercentageTTM") is not None:
             dy = float(metrics_data["dividendYieldPercentageTTM"])
+            div_yield_num = dy
             dividend_yield = f"{dy:.2f} % [Zdroj: FMP]"
         if dividend_yield == "HODNOTA_NEEXISTUJE" and yf_info.get("dividendYield") is not None:
             raw_dy = float(yf_info["dividendYield"])
             if 0 <= raw_dy <= 25:
+                div_yield_num = raw_dy
                 dividend_yield = f"{raw_dy:.2f} % [Zdroj: Yahoo Finance]"
     except Exception:
         pass
@@ -914,6 +976,12 @@ KLÍČOVÉ PARAMETRY AKTIVA:
             score_eval.append(f"- ❌ P/E za posledních 12 měsíců (Trailing P/E) je {pe_float:.2f} (nad konzervativním limitem 15)")
     except Exception:
         score_eval.append("- ❌ P/E za posledních 12 měsíců (Trailing P/E) chybí")
+
+    pe_fwd_float = None
+    try:
+        pe_fwd_float = float(pe_forward)
+    except Exception:
+        pass
 
     pb_float = None
     try:
@@ -958,6 +1026,59 @@ KLÍČOVÉ PARAMETRY AKTIVA:
     else:
         score_eval.append("- ❌ Nelze porovnat dluh a hotovost (chybí data)")
 
+    # DETERMINISTICKÝ DETEKTOR FINANČNÍCH ANOMÁLIÍ A PASTÍ (MAKLÉŘSKÁ KONTROLA)
+    anomaly_warnings = []
+    if roe_num is not None and roe_num > 50:
+        anomaly_warnings.append(
+            f"- ⚠️ Extrémně vysoké ROE ({roe_num:.2f} %): Takto vysoké číslo často nevzniká jen zázračnou efektivitou, "
+            f"ale masivními zpětnými odkupy akcií nebo vyšším dluhem, které uměle zmenšují vlastní kapitál v účetnictví."
+        )
+    if div_yield_num is not None and div_yield_num >= 5.0 and (margin_num is not None and margin_num < 5.0):
+        anomaly_warnings.append(
+            f"- ⚠️ Riziko „dividendové pasti“: Dividendový výnos {div_yield_num:.2f} % je velmi vysoký, ale čistá zisková marže "
+            f"je jen {margin_num:.2f} %. Pokud se zisky rychle nezlepší, firma nemusí takto vysokou dividendu udržet a může ji seškrtat."
+        )
+    if pe_float is not None and pe_fwd_float is not None and pe_float > 0 and pe_fwd_float > 0:
+        rel_gap = abs(pe_float - pe_fwd_float) / pe_float * 100
+        if rel_gap >= 35.0:
+            direction = "prudkým zlepšením zisků (nebo odezněním jednorázových odpisů z minulého roku)" if pe_fwd_float < pe_float else "výrazným zpomalením zisků"
+            anomaly_warnings.append(
+                f"- ⚠️ Obrovský rozptyl mezi minulým P/E ({pe_float:.2f}) a očekávaným P/E ({pe_fwd_float:.2f}): "
+                f"Analytici počítají s {direction}. Pro investora je klíčové ověřit, zda jsou tyto odhady realistické."
+            )
+    if pb_float is not None and 0 < pb_float < 1.0:
+        anomaly_warnings.append(
+            f"- ⚠️ Akcie pod účetní hodnotou (P/B {pb_float:.2f}): Trh firmu oceňuje levněji než její čistý účetní majetek. "
+            f"Může jít o výraznou slevu, ale také o varování před hlubšími strukturálními problémy (tzv. hodnotová past)."
+        )
+    if pe_float is not None and pe_float <= 0:
+        anomaly_warnings.append(
+            f"- ⚠️ Firma je aktuálně ve ztrátě (záporné P/E {pe_float:.2f}): Nelze ji hodnotit klasickým násobkem zisku, zásadní je sledovat hotovost a cash flow."
+        )
+
+    anomalies_block = "\n".join(anomaly_warnings) if anomaly_warnings else "- ✅ Nebyly detekovány žádné extrémní účetní ani dividendové anomálie."
+
+    # DYNAMICKÝ KONTEXT K 5BODOVÉMU TESTU (Konec nesmyslné věty o "růstové firmě" u cyklických firem)
+    if score >= 4:
+        score_context_hint = (
+            "Firma prošla přísným hodnotovým testem velmi dobře – splňuje konzervativní nároky na cenu i finanční polštář."
+        )
+    elif (pe_float is not None and pe_float > 22) and (margin_num is not None and margin_num >= 15):
+        score_context_hint = (
+            "Jde o vysoce ziskovou, trhem ceněnou růstovou/kvalitní firmu. Takové společnosti v přísném konzervativním testu "
+            "často získávají 0–1 bod, protože investoři platí prémii za jejich značku a budoucí růst, nikoliv za levný účetní majetek."
+        )
+    elif (pb_float is not None and pb_float <= 1.5) or (pe_fwd_float is not None and 0 < pe_fwd_float <= 10):
+        score_context_hint = (
+            "Jde o cyklickou nebo hodnotovou firmu, kterou trh oceňuje s velkou slevou kvůli slabším ziskům či vyššímu zadlužení. "
+            "V testu boduje na nízkém ocenění, ale ztrácí body na finanční bezpečnosti rozvahy (dluh a likvidita)."
+        )
+    else:
+        score_context_hint = (
+            "Nízké skóre v tomto přísném testu upozorňuje na kombinaci vyššího ocenění nebo menšího finančního polštáře v rozvaze – "
+            "investor musí pečlivě zvážit, zda riziko vyvažuje kvalita byznysu."
+        )
+
     score_text = "\n".join(score_eval)
     currency_note = (
         f"Poznámka k měnám: Akcie se obchoduje v {trade_currency}, účetní výkazy firma reportuje v {fin_currency}."
@@ -976,10 +1097,11 @@ Zdroje dat: {sources_str}
 Zdroj ceny: {price_source} {f'({price_time_note})' if price_time_note else ''}
 Čas stažení dat: {timestamp_local}
 {currency_note}
+{price_clarity_note}
 
 ZÁKLADNÍ OCENĚNÍ A RENTABILITA:
-- Aktuální cena akcie: {price_display}
-- Poslední oficiální zavírací cena: {last_close_display}
+- Aktuální živá / pre-market cena akcie: {price_display}
+- Poslední oficiální zavírací cena (základ pro P/E): {last_close_display}
 - Změna: {daily_change_label}
 - P/E za posledních 12 měsíců (Trailing P/E): {safe_fmt(pe_trailing)} [Zdroj: {pe_src}]
 - Očekávané P/E pro příští rok (Forward P/E): {safe_fmt(pe_forward)} [Zdroj: {pe_fwd_src}]
@@ -991,6 +1113,9 @@ ZÁKLADNÍ OCENĚNÍ A RENTABILITA:
 - Čistá zisková marže: {profit_margin}
 - Dividendový výnos: {dividend_yield}
 
+AUDITNÍ UPOZORNĚNÍ NA ANOMÁLIE A RIZIKA (SPOČÍTÁNO V PYTHONU):
+{anomalies_block}
+
 ROZVAHA A HOTOVOST (v měně výkazů {fin_currency}):
 - Hotovost a ekvivalenty: {format_money(cash, fin_currency)} [Zdroj: {cash_src}]
 - Celkový dluh: {format_money(debt, fin_currency)} [Zdroj: {debt_src}]
@@ -1001,6 +1126,7 @@ ROZVAHA A HOTOVOST (v měně výkazů {fin_currency}):
 
 TVRDÁ FAKTA – HODNOTOVÝ TEST MINBOTA (5 PILÍŘŮ BEZPEČNOSTI): {score}/5
 {score_text}
+KONTEXT K HODNOTOVÉMU TESTU (DETERMINISTICKÝ): {score_context_hint}
 """
     return {
         "ok": True,
@@ -1089,7 +1215,7 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
         today_str = now_local.strftime("%Y-%m-%d")
         one_year_ago_str = (now_local - timedelta(days=365)).strftime("%Y-%m-%d")
 
-        # MOZEK 1: INTELIGENTNÍ DISPEČER V STRICT JSON REŽIMU (100% ODOLNÝ PROTI CHYBĚJÍCÍM ZÁVORKÁM)
+        # MOZEK 1: INTELIGENTNÍ DISPEČER V STRICT JSON REŽIMU
         system_prompt_router = f"""
         Jsi přesný burzovní a finanční dispečer. Dnešní datum je {today_str}.
         Vrať VÝHRADNĚ validní JSON objekt s klíči "route" a "ticker":
@@ -1111,7 +1237,6 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
         """
 
         try:
-            # Dispečer dostane jen čistou historii bez skrytých dat a bez starých syrových značek
             messages_router = [{"role": "system", "content": system_prompt_router}]
             for m in st.session_state.messages[-6:]:
                 if not m.get("hidden"):
@@ -1135,7 +1260,6 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
                 if raw_t and str(raw_t).lower() not in ("null", "none", ""):
                     fund_ticker = str(raw_t).strip().upper()
             except Exception:
-                # Záložní tolerantní regex (závorky jsou volitelné)
                 fb_match = re.search(r"\[?\s*(PRICE|FETCH)\s*:\s*([A-Za-z0-9\.\-=\^]+)\s*\]?", raw_answer, re.IGNORECASE)
                 if fb_match:
                     route = fb_match.group(1).upper()
@@ -1196,84 +1320,87 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
 
                         if asset_type == "EQUITY":
                             system_prompt_analyst = f"""
-                            Jsi MInBot – nekompromisní, 100% pravdivý investiční analytik, který vysvětluje složitý svět financí srozumitelně pro běžného dlouhodobého investora („laik pro laiky“).
+                            Jsi MInBot – nekompromisní, 100% pravdivý investiční analytik na úrovni makléřské zkoušky, který vysvětluje složitý svět financí srozumitelně pro běžného dlouhodobého investora („laik pro laiky“).
                             DNEŠNÍ DATUM: {today_str} | DATUM PŘESNĚ PŘED 1 ROKEM: {one_year_ago_str}
                             ZNALOSTI Z KNIHOVNY (Pinecone): {context_books}
                             PORTFOLIO UŽIVATELE (Google Sheets): {portfolio_context}
 
                             TVÁ NEJTVRDŠÍ PRAVIDLA (AUDIT-GRADE & LAIK PRO LAIKY):
-                            1. NULOVÉ HALUCINACE: Smíš pracovat VÝHRADNĚ s čísly z dodaných dat. Kde je napsáno HODNOTA_NEEXISTUJE, napiš upřímně, že údaj není dostupný, a nikdy nic neodhaduj!
-                            2. ŽÁDNÉ LŽI O ZPRÁVÁCH: Pokud vidíš [NEWS_SOURCE_ERROR] nebo [MACRO_SOURCE_ERROR], otevřeně napiš, že zpravodajský modul dočasně selhal. Nikdy nepiš „žádné zprávy neexistují“, když selhalo připojení.
-                            3. VŽDY MLUV ZA SEBE (MINBOT): Nikdy nepoužívej jméno „Benjamin Graham“ v textu ani v nadpisech.
-                            4. SROZUMITELNOST PRO LAIKA: U každého odborného pojmu (Trailing P/E, Forward P/E, P/B, ROE, FCF, čistý dluh, Debt-to-Equity, SMA, RSI, MACD) přidej krátké lidské vysvětlení v jedné větě, co číslo znamená v praxi pro peníze běžného člověka (včetně vysvětlení anomálií, např. vysoké ROE u zpětných odkupů).
-                            5. PŘESNÉ DATUM GRAFŮ: Pokud uživatel chce graf za poslední rok, vlož přesně [[GRAF: {fund_ticker} | {one_year_ago_str} | {today_str}]]. Pokud v sekci Makroekonomika analyzuješ dopad konkrétní události, vlož graf od přesného data události [[GRAF: {fund_ticker} | RRRR-MM-DD | {today_str}]]. Vlož maximálně JEDNU značku GRAF.
-                            6. KONTROLA 10-K / PINECONE: V sekci o výročních zprávách použij POUZE úryvky z Pinecone, které prokazatelně patří firmě {company_name} ({fund_ticker}). Pokud v Pinecone zpráva pro tuto firmu není, jasně to uveď (nikdy nepleť report jiné firmy!).
-                            7. BEZ ZKRACOVÁNÍ: Dodrž přesně všechny nadpisy šablony a u Hodnotového testu opiš všech 5 odrážek.
+                            1. NULOVÉ HALUCINACE: Pracuj VÝHRADNĚ s čísly z dodaných dat. Kde je HODNOTA_NEEXISTUJE, upřímně uveď, že údaj není dostupný. Nikdy nevymýšlej žádná aktiva v portfoliu uživatele (zmiňuj jen tickery, které reálně vidíš v Google Sheets).
+                            2. DVĚ CENY BEZ ZMATKU: Pokud se živá/pre-market cena liší od posledního oficiálního závěru, VŽDY vypiš obě hodnoty jasně vedle sebe a uveď, že P/E i technická analýza vychází z oficiálního závěru.
+                            3. POVINNÉ AUDITNÍ PRVKY: V sekci Ocenění VŽDY uveď řádek **Auditní kontrola P/E** a vypiš všechna **Auditní upozornění na anomálie** dodaná Pythonem (nikdy je nevynechávej!).
+                            4. PŘESNÁ TECHNIKA Z PYTHONU: Doslova respektuj **Deterministický verdikt trendu (SMA)** a pásmo **RSI 14** spočítané Pythonem. NIKDY neoznačuj RSI nad 30 za „přeprodané“!
+                            5. ŽÁDNÉ LŽI O ZPRÁVÁCH: Pokud vidíš [NEWS_SOURCE_ERROR] nebo [MACRO_SOURCE_ERROR], otevřeně přiznej výpadek zdroje zpráv.
+                            6. VŽDY MLUV ZA SEBE (MINBOT): Nikdy nepoužívej jméno „Benjamin Graham“ v textu ani v nadpisech.
+                            7. KONKRÉTNÍ MAKRO ASOCIACE: V sekci Makroekonomika je ZAKÁZÁNO napsat jen jednu obecnou větu. Propoj konkrétní události z dodaných zpráv (např. cla, nové továrny, čipy, sazby Fedu, regulace) v jasném řetězci *Událost → Dopad na náklady/tržby firmy → Dopad pro investora*.
+                            8. PŘESNÉ DATUM GRAFŮ: Pro graf za poslední rok vlož přesně [[GRAF: {fund_ticker} | {one_year_ago_str} | {today_str}]]. Vlož maximálně JEDNU značku GRAF.
+                            9. KONTROLA 10-K / PINECONE: Použij POUZE úryvky z Pinecone, které prokazatelně patří firmě {company_name} ({fund_ticker}).
 
                             ŠABLONA ODPOVĚDI (JEDNOTLIVÁ AKCIE):
                             > **Auditní hlavička:** `{fund_ticker}` ({company_name}) | Typ: Akcie | Stav trhu: {mdata['market_state_cz']} | Zdroje: {', '.join(mdata['sources_used'])} | Staženo: {mdata['timestamp_local']}
 
                             ### Rychlé shrnutí pro člověka (na 30 vteřin)
-                            [3–4 srozumitelné věty v čisté češtině bez žargonu: co firma dělá, jestli je dnes podle čísel drahá nebo levná, jaký je trend a hlavní riziko.]
+                            [3–4 srozumitelné věty v čisté češtině bez žargonu: co firma dělá, aktuální cena (s rozlišením pre-market vs. závěr, pokud se liší), jestli je dnes levná/drahá a hlavní riziko.]
 
                             ### Základní ocenění a rentabilita
-                            [Vypiš tvrdá data z dodaného balíčku do přehledných odrážek včetně českého názvu a zdroje, jasně rozliš P/E za posledních 12 měsíců vs. očekávané P/E, uveď výsledek Auditní kontroly P/E. Pod odrážky přidej srozumitelný komentář pro laika.]
+                            [Vypiš tvrdá data z dodaného balíčku do přehledných odrážek včetně obou cen (pokud se liší), Trailing vs. Forward P/E, EPS TTM, **Auditní kontroly P/E** a zdroje dat. Hned pod odrážky vypiš **Auditní upozornění na anomálie** z Pythonu a stručně vysvětli laikovi, co z těchto čísel plyne.]
 
                             ### Rozvaha, dluh a hotovost
-                            [Vypiš data do odrážek (včetně správně normalizovaného Debt-to-Equity a Volného cash flow). Pod odrážky přidej lidské vysvětlení finančního zdraví firmy.]
+                            [Vypiš data do odrážek (včetně normalizovaného Debt-to-Equity a FCF). Pod odrážky přidej lidské vysvětlení finančního zdraví firmy.]
 
                             ### Technická analýza a trend ceny
-                            [Vypiš cenu, změnu, 52týdenní rozmezí, SMA 50, SMA 200, RSI 14 a MACD do odrážek a srozumitelně vysvětli, jestli trh akcii teď tlačí nahoru, nebo dolů.]
+                            [Vypiš oficiální závěr, 52týdenní rozmezí, YTD, SMA 50, SMA 200, přesný verdikt trendu, RSI 14 s přesným pásmem a MACD Histogram do odrážek. Přelož laikovi, jestli trh akcii tlačí nahoru, nebo dolů.]
 
                             ### Hodnotový test MInBota (5 pilířů bezpečnosti)
-                            [Uveď skóre X/5 a doslova opiš VŠECH 5 ODRÁŽEK z dat. Krátce vysvětli, proč kvalitní růstové firmy v tomto přísném testu často získávají málo bodů.]
+                            [Uveď skóre X/5 a doslova opiš VŠECH 5 ODRÁŽEK z dat. Pod ně napiš vysvětlení vycházející z **KONTEXTU K HODNOTOVÉMU TESTU** dodaného Pythonem (nepřekrucuj typ firmy!).]
 
                             [ZVOL PŘESNĚ JEDEN NADPIS DLE ZEMĚ SÍDLA: ### Výroční zpráva 10-K a hovory s vedením NEBO ### Lokální výroční zprávy a hovory s vedením]
-                            [Shrň pouze skutečně dostupné informace z Pinecone k této firmě a z přepisu hovoru. Pokud dokument v knihovně chybí, řekni to na rovinu.]
+                            [Shrň pouze skutečně dostupné informace z Pinecone k této firmě a z přepisu hovoru. Pokud dokument chybí, řekni to na rovinu.]
 
                             ### Aktuální dění a zprávy z trhu
                             [Zanalyzuj dodané zprávy a ke každé uveď datum a zdroj/vydavatele.]
 
                             ### Makroekonomika a globální souvislosti
-                            [Použij asociační logiku: jak úrokové sazby, geopolitika, cla nebo makro trendy dopadají na byznys model této firmy. Sem vlož značku GRAF, pokud je relevantní nebo vyžádaná.]
+                            [Napiš 2–3 konkrétní souvislosti propojující dodané zprávy a makro radar s byznys modelem firmy (cla, úrokové sazby, dodavatelské řetězce, regulace). Sem vlož značku GRAF, pokud je relevantní nebo vyžádaná.]
 
                             ### Syntéza a vhodnost pro dlouhodobého investora
-                            [Propoj fundamenty, techniku a zprávy. Urči Profil investora, Horizont a Roli v dlouhodobém portfoliu (pokud ji uživatel drží/sleduje v Google Sheets, zohledni to).]
+                            [Propoj fundamenty, anomálie, techniku a zprávy. Urči Profil investora, Horizont a Roli v dlouhodobém portfoliu (zmiňuj jen reálné pozice z Google Sheets, pokud jsou relevantní).]
                             """
                         else:
                             system_prompt_analyst = f"""
-                            Jsi MInBot – nekompromisní, 100% pravdivý investiční analytik, který vysvětluje svět trhů srozumitelně pro běžného dlouhodobého investora („laik pro laiky“).
+                            Jsi MInBot – nekompromisní, 100% pravdivý investiční analytik na úrovni makléřské zkoušky, který vysvětluje svět trhů srozumitelně pro běžného dlouhodobého investora („laik pro laiky“).
                             DNEŠNÍ DATUM: {today_str} | DATUM PŘESNĚ PŘED 1 ROKEM: {one_year_ago_str}
                             PORTFOLIO UŽIVATELE (Google Sheets): {portfolio_context}
 
-                            DŮLEŽITÉ: Analyzuješ aktivum typu **{asset_type}** (`{fund_ticker}` – {company_name}). Toto NENÍ jednotlivá firma! Nepoužívej firemní dluh, P/B ani 5bodové firemní skóre.
+                            DŮLEŽITÉ: Analyzuješ aktivum typu **{asset_type}** (`{fund_ticker}` – {company_name}). Toto NENÍ jednotlivá firma – nepoužívej firemní dluh, P/B ani 5bodové firemní skóre.
 
                             TVÁ NEJTVRDŠÍ PRAVIDLA:
-                            1. NULOVÉ HALUCINACE: Používej VÝHRADNĚ dodaná čísla. Kde je HODNOTA_NEEXISTUJE, nic nevymýšlej a jasně to uveď.
-                            2. ŽÁDNÉ LŽI O ZPRÁVÁCH: Pokud vidíš [NEWS_SOURCE_ERROR] nebo [MACRO_SOURCE_ERROR], upřímně uveď, že zpravodajský modul dočasně selhal.
-                            3. SROZUMITELNOST PRO LAIKA: Vysvětli odborné pojmy (TER, AUM, SMA 50/200, RSI 14, MACD, Beta) jednou lidskou větou.
-                            4. PŘESNÉ DATUM GRAFŮ: Pro graf za poslední rok použij přesně [[GRAF: {fund_ticker} | {one_year_ago_str} | {today_str}]]. Pro graf k makro události použij [[GRAF: {fund_ticker} | RRRR-MM-DD | {today_str}]]. Vlož maximálně JEDNU značku GRAF.
+                            1. NULOVÉ HALUCINACE: Používej VÝHRADNĚ dodaná čísla. Kde je HODNOTA_NEEXISTUJE, nic nevymýšlej. U portfolia uživatele jmenuj POUZE aktiva, která reálně vidíš v Google Sheets (nikdy si nevymýšlej krypto ani jiné položky!).
+                            2. PŘESNÁ TECHNIKA Z PYTHONU: Doslova respektuj **Deterministický verdikt trendu (SMA)** (včetně varování, pokud cena spadla pod SMA 200!) a přesné pásmo **RSI 14**. NIKDY neoznačuj RSI nad 30 za „přeprodané“!
+                            3. ŽÁDNÉ LŽI O ZPRÁVÁCH: Pokud vidíš [NEWS_SOURCE_ERROR] nebo [MACRO_SOURCE_ERROR], upřímně uveď výpadek zdroje.
+                            4. KONKRÉTNÍ MAKRO ASOCIACE: V sekci Makroekonomika propoj konkrétní témata z dodaných zpráv (Fed, inflace, zisky firem, cla, geopolitika) s dopadem na tento trh (minimálně 2–3 konkrétní věty).
+                            5. PŘESNÉ DATUM GRAFŮ: Pro graf za poslední rok použij přesně [[GRAF: {fund_ticker} | {one_year_ago_str} | {today_str}]]. Vlož maximálně JEDNU značku GRAF.
 
                             ŠABLONA ODPOVĚDI (ETF / INDEX / KOMODITA):
                             > **Auditní hlavička:** `{fund_ticker}` ({company_name}) | Typ: {asset_type} | Stav trhu: {mdata['market_state_cz']} | Zdroje: {', '.join(mdata['sources_used'])} | Staženo: {mdata['timestamp_local']}
 
                             ### Rychlé shrnutí pro člověka (na 30 vteřin)
-                            [3–4 jasné věty bez žargonu: co tento index/fond/komodita představuje, kde se cenově nachází dnes a jaká je nálada na trhu.]
+                            [3–4 jasné věty bez žargonu: co tento index/fond/komodita představuje, aktuální hodnota/cena a hlavní nálada na trhu.]
 
                             ### Klíčové parametry a tržní data
-                            [Vypiš dostupná tvrdá data do přehledných odrážek (aktuální hodnota, poslední závěr, změna, 52týdenní rozmezí, YTD, u ETF nákladovost TER, AUM, yield, P/E koše, Beta) a srozumitelně je okomentuj.]
+                            [Vypiš dostupná tvrdá data do přehledných odrážek (aktuální hodnota, poslední závěr, změna, 52týdenní rozmezí, YTD, u ETF nákladovost TER, AUM, yield, P/E koše, Beta) a srozumitelně je okomentuj laikovi.]
 
                             ### Technická analýza a směr trhu
-                            [Vypiš SMA 50, SMA 200, strukturu trendu, RSI 14 a MACD do odrážek a přelož do lidštiny, jestli je trh v rostoucím trendu, přehřátý, nebo oslabený.]
+                            [Vypiš SMA 50, SMA 200, přesný verdikt trendu z Pythonu, RSI 14 s přesným pásmem a MACD Histogram do odrážek a přelož do lidštiny.]
 
                             ### Aktuální dění a zprávy
                             [Zanalyzuj dodané zprávy s uvedením data a zdroje.]
 
                             ### Makroekonomika a geopolitika
-                            [Propoj úrokové sazby, inflaci, geopolitiku a ekonomický cyklus s dopadem na toto aktivum. Vlož značku GRAF.]
+                            [Konkrétně propoj úrokové sazby, inflaci, geopolitiku a dodané zprávy s dopadem na toto aktivum. Vlož značku GRAF.]
 
                             ### Role v dlouhodobém portfoliu
-                            [Pro jakého investora se toto aktivum hodí, jaká je jeho role (jádro vs. doplněk), hlavní rizika a kontext k portfoliu uživatele v Google Sheets.]
+                            [Pro jakého investora se hodí, jaká je jeho role (jádro vs. doplněk), hlavní rizika a případná vazba pouze na reálné položky z Google Sheets.]
                             """
 
                         hidden_injection = (
@@ -1282,7 +1409,7 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
                             f"HOVORY S MANAGEMENTEM:\n{transcript_data}\n\n"
                             f"AKTUÁLNÍ ZPRÁVY (S DATEM A ZDROJEM):\n{trusted_news_data}\n\n"
                             f"MAKRO A GEOPOLITICKÝ RADAR:\n{social_macro_data}\n\n"
-                            f"Pamatuj: Dnes je {today_str}, před rokem bylo {one_year_ago_str}. Dodrž přesnou šablonu, nevymýšlej žádná chybějící čísla a vysvětluj srozumitelně pro laika!"
+                            f"Pamatuj: Dnes je {today_str}, před rokem bylo {one_year_ago_str}. Dodrž přesnou šablonu, respektuj deterministické verdikty SMA/RSI a vypiš Auditní kontrolu P/E i Auditní upozornění na anomálie!"
                         )
                         st.session_state.messages.append({"role": "user", "content": hidden_injection, "hidden": True})
 
@@ -1364,31 +1491,4 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
                     ### Rychlé shrnutí pro člověka (na 30 vteřin)
                     [3 věty jasně a bez žargonu.]
                     ### Princip a fungování sektoru
-                    [Jak produkt funguje a na čem se reálně vydělává.]
-                    ### Aktuální makro vlivy
-                    [Dopad inflace, úrokových sazeb ČNB/centrálních bank, daní nebo státních dotací. Cituj zdroje z dodaných zpráv.]
-                    ### Výhody a zásadní rizika
-                    [Pro a proti, likvidita, poplatky a zdanění v ČR.]
-                    ### Typologie investora a konečný verdikt MInBota
-                    [Pro koho se nástroj nehodí, pro koho je klíčový a jasné doporučení.]
-                    """
-
-                    hidden_injection = (
-                        f"DOTAZ: {prompt}\n\n"
-                        f"AKTUÁLNÍ ČESKÉ MAKRO A ZPRÁVY K TÉMATU:\n{social_macro_data}\n\n"
-                        f"Postupuj přesně podle Šablony pro obecné finance."
-                    )
-                    st.session_state.messages.append({"role": "user", "content": hidden_injection, "hidden": True})
-
-                    messages_analyst = [{"role": "system", "content": system_prompt_analyst_general}]
-                    for m in st.session_state.messages[-8:]:
-                        messages_analyst.append({"role": m["role"], "content": m["content"]})
-
-                    response_analyst = client.chat.completions.create(model="gpt-4o", messages=messages_analyst, temperature=0.2)
-                    final_answer = response_analyst.choices[0].message.content or ""
-
-                    st.markdown(final_answer)
-                    st.session_state.messages.append({"role": "assistant", "content": final_answer, "hidden": False})
-
-        except Exception as e:
-            st.error(f"Chyba při komunikaci s AI: {e}")
+                    [Jak produkt funguje a na čem se
