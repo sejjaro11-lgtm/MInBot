@@ -1491,4 +1491,31 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
                     ### Rychlé shrnutí pro člověka (na 30 vteřin)
                     [3 věty jasně a bez žargonu.]
                     ### Princip a fungování sektoru
-                    [Jak produkt funguje a na čem se
+                    [Jak produkt funguje a na čem se reálně vydělává.]
+                    ### Aktuální makro vlivy
+                    [Dopad inflace, úrokových sazeb ČNB/centrálních bank, daní nebo státních dotací. Cituj zdroje z dodaných zpráv.]
+                    ### Výhody a zásadní rizika
+                    [Pro a proti, likvidita, poplatky a zdanění v ČR.]
+                    ### Typologie investora a konečný verdikt MInBota
+                    [Pro koho se nástroj nehodí, pro koho je klíčový a jasné doporučení.]
+                    """
+
+                    hidden_injection = (
+                        f"DOTAZ: {prompt}\n\n"
+                        f"AKTUÁLNÍ ČESKÉ MAKRO A ZPRÁVY K TÉMATU:\n{social_macro_data}\n\n"
+                        f"Postupuj přesně podle Šablony pro obecné finance."
+                    )
+                    st.session_state.messages.append({"role": "user", "content": hidden_injection, "hidden": True})
+
+                    messages_analyst = [{"role": "system", "content": system_prompt_analyst_general}]
+                    for m in st.session_state.messages[-8:]:
+                        messages_analyst.append({"role": m["role"], "content": m["content"]})
+
+                    response_analyst = client.chat.completions.create(model="gpt-4o", messages=messages_analyst, temperature=0.2)
+                    final_answer = response_analyst.choices[0].message.content or ""
+
+                    st.markdown(final_answer)
+                    st.session_state.messages.append({"role": "assistant", "content": final_answer, "hidden": False})
+
+        except Exception as e:
+            st.error(f"Chyba při komunikaci s AI: {e}")
