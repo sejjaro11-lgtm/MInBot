@@ -1420,7 +1420,7 @@ if prompt := st.chat_input("Zeptej se mě na akcie, ETF, indexy (S&P 500), komod
                         response_analyst = client.chat.completions.create(model="gpt-4o", messages=messages_analyst, temperature=0.2)
                         final_answer = response_analyst.choices[0].message.content or ""
 
-                        chart_match = re.search(r"\[\[GRAF:\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\]\]", final_answer, re.IGNORECASE)
+                        chart_match = re.search(r"\[{1,2}GRAF:\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\]{1,2}", final_answer, re.IGNORECASE)
                         chart_ticker = start_date = end_date = None
                         if chart_match:
                             final_answer = final_answer.replace(chart_match.group(0), "").strip()
